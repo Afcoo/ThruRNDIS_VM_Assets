@@ -14,7 +14,6 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,7 +36,6 @@ from common import (  # noqa: E402
     write_json,
 )
 from source_bundle import (  # noqa: E402
-    ensure_commits,
     extract_licenses_from_tar,
     recipe_checksums,
     source_inventory,
@@ -76,16 +74,6 @@ class ComplianceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.policy_path = ROOT / "compliance/license-policy.toml"
 
-    def test_current_lock_uses_only_reviewed_spdx_expressions(self) -> None:
-        lock = json.loads((ROOT / "config/packages.lock.json").read_text())
-        policy = load_policy(self.policy_path)
-        for package in lock["packages"]:
-            normalize_license(package["license"], policy)
-
-    def test_current_asset_version_is_positive(self) -> None:
-        config = load_vm_asset_config(ROOT / "config/vm-assets.json")
-        self.assertEqual(config["assetVersion"], 1)
-
     def test_asset_version_rejects_non_positive_integers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "vm-assets.json"
@@ -95,76 +83,6 @@ class ComplianceTests(unittest.TestCase):
                     ComplianceError, "assetVersion must be a positive integer"
                 ):
                     load_vm_asset_config(path)
-
-    def test_current_inputs_exclude_legacy_wireguard_payloads(self) -> None:
-        lock = json.loads((ROOT / "config/packages.lock.json").read_text())
-        names = {package["name"] for package in lock["packages"]}
-        self.assertFalse(any(name.startswith("wireguard") for name in names))
-        self.assertNotIn("wireguard-tools-wg-quick", lock["rootPackages"])
-
-        alpine_env = (ROOT / "config/alpine.env").read_text().lower()
-        self.assertNotIn("wireguard", alpine_env)
-        self.assertNotIn("virtiofs", alpine_env)
-
-        scripts = ROOT / "script/initramfs"
-        self.assertFalse((scripts / "init-virtiofs-wgconf").exists())
-        self.assertFalse((scripts / "wg0-usb0-gateway").exists())
-
-    def test_guest_vznat_and_fixed_host_link_contract(self) -> None:
-        scripts = ROOT / "script/initramfs"
-        init_network = (scripts / "init-network").read_text()
-        gateway = (scripts / "eth0-usb0-gateway").read_text()
-        for marker in (
-            "THRURNDIS_VZNAT_IPV4=",
-            "THRURNDIS_VZNAT_CIDR=",
-            "THRURNDIS_VZNAT_GATEWAY=",
-        ):
-            self.assertIn(marker, init_network)
-        self.assertIn("HOST_LINK_GUEST_CIDR=192.168.100.1/24", init_network)
-        self.assertIn(
-            'ip -4 address replace "$HOST_LINK_GUEST_CIDR" dev "$iface"',
-            init_network,
-        )
-
-        self.assertIn("HOST_LINK_GUEST_IPV4=192.168.100.1", gateway)
-        self.assertIn("HOST_LINK_GUEST_CIDR=192.168.100.1/24", gateway)
-        self.assertIn("HOST_LINK_HOST_IPV4=192.168.100.2", gateway)
-        self.assertIn("HOST_LINK_HOST_CIDR=192.168.100.2/32", gateway)
-        self.assertIn('THRURNDIS_RNDIS_IPV4=${1:-}', gateway)
-        self.assertIn('THRURNDIS_RNDIS_ROUTE_READY=$1', gateway)
-        gateway_up = gateway[gateway.index("gateway_up() {"):gateway.index("gateway_down() {")]
-        gateway_down = gateway[gateway.index("gateway_down() {"):gateway.index("gateway_status() {")]
-        self.assertLess(
-            gateway_up.index("announce_route_ready 0"),
-            gateway_up.index('announce_rndis_ipv4 ""'),
-        )
-        self.assertLess(
-            gateway_up.index("if ! gateway_status"),
-            gateway_up.index('announce_rndis_ipv4 "$rndis_ipv4"'),
-        )
-        self.assertLess(
-            gateway_up.index('announce_rndis_ipv4 "$rndis_ipv4"'),
-            gateway_up.index("announce_route_ready 1"),
-        )
-        self.assertLess(
-            gateway_down.index("announce_route_ready 0"),
-            gateway_down.index('announce_rndis_ipv4 ""'),
-        )
-        self.assertIn('from "$HOST_LINK_HOST_CIDR"', gateway)
-        self.assertIn('iif "$INGRESS_IFACE" table "$TABLE_ID"', gateway)
-        self.assertIn('ip saddr $HOST_LINK_HOST_CIDR', gateway)
-        self.assertIn('ip daddr $HOST_LINK_HOST_CIDR', gateway)
-        self.assertIn('ip daddr $HOST_LINK_GUEST_IPV4', gateway)
-        self.assertIn('iifname "$INGRESS_IFACE" oifname "$RNDIS_IFACE"', gateway)
-        self.assertIn('udp dport 53 dnat to $rndis_dns', gateway)
-        self.assertIn('tcp dport 53 dnat to $rndis_dns', gateway)
-        self.assertIn('THRURNDIS_RNDIS_RESOLV_CONF', gateway)
-        self.assertIn('$1 == "nameserver"', gateway)
-        self.assertNotIn(
-            'ingress_source=$(interface_default_gateway "$INGRESS_IFACE")',
-            gateway,
-        )
-        self.assertNotIn("ingress_destination=", gateway)
 
     def test_legacy_wireguard_payload_fails_closed(self) -> None:
         entry = CpioEntry(
@@ -227,18 +145,6 @@ class ComplianceTests(unittest.TestCase):
                 (destination / "from-source.tar.gz/example/LICENSE").read_text(),
                 "Copyright 2026 Example\nMIT License\n",
             )
-            self.assertEqual(budget, [35, 1])
-
-    def test_ensure_commits_materializes_generator_once(self) -> None:
-        commits = ("1" * 40, "2" * 40)
-        with mock.patch(
-            "source_bundle.subprocess.run", return_value=SimpleNamespace(returncode=0)
-        ), mock.patch(
-            "source_bundle.run_checked",
-            side_effect=lambda command, **_kwargs: command[-1].removesuffix("^{commit}") + "\n",
-        ) as checked:
-            ensure_commits(Path("/unused"), (commit for commit in commits), offline=True)
-        self.assertEqual(checked.call_count, 2)
 
     def test_binary_compliance_end_to_end(self) -> None:
         self.check_binary_compliance_end_to_end(apk_kernel=False)

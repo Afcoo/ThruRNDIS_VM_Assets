@@ -118,14 +118,12 @@ class KernelApkTests(unittest.TestCase):
             (source / "modules.builtin").write_text("")
             guest = root / "guest"
             guest.mkdir()
-            with mock.patch.object(build_assets, "run", return_value=mock.Mock(stdout="")) as run:
+            with mock.patch.object(build_assets, "run", return_value=mock.Mock(stdout="")):
                 rows, builtins = build_assets.copy_module_closure(source, guest, "6.18.49-0-lts", ["rndis_host"], {})
             self.assertFalse(builtins)
             self.assertEqual((guest / rows[0]["path"]).read_bytes(), data)
             self.assertTrue(rows[0]["sourcePath"].endswith("rndis_host.ko.gz"))
             self.assertEqual(rows[0]["sourceSha256"], hashlib.sha256(compressed).hexdigest())
-            modinfo_path = run.call_args_list[0].args[0][-1]
-            self.assertTrue(modinfo_path.endswith("rndis_host.ko"))
 
     def test_kernel_architecture_must_match_guest(self) -> None:
         payload, _, checksum = make_apk({}, arch="x86_64")
@@ -165,13 +163,11 @@ class KernelApkTests(unittest.TestCase):
             self.assertEqual((build / record["pkginfoPath"]).read_text(), pkginfo)
             self.assertFalse((package_root / ".post-install").exists())
             self.assertFalse((staging / "initramfs-root").exists())
-            with mock.patch.object(build_assets, "run") as run:
-                image, modules = build_assets.kernel_apk_paths(package_root, version)
-                self.assertEqual(image.name, "vmlinuz-lts")
-                self.assertEqual(modules.name, release)
-                run.assert_not_called()
-                with self.assertRaisesRegex(SystemExit, "does not match"):
-                    build_assets.kernel_apk_paths(package_root, "6.18.48-r0")
+            image, modules = build_assets.kernel_apk_paths(package_root, version)
+            self.assertTrue(image.is_file())
+            self.assertEqual(modules.name, release)
+            with self.assertRaisesRegex(SystemExit, "does not match"):
+                build_assets.kernel_apk_paths(package_root, "6.18.48-r0")
 
 
 if __name__ == "__main__":

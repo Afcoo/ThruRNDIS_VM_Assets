@@ -13,52 +13,111 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "script/initramfs/port-forwarding"
+GATEWAY = ROOT / "script/initramfs/eth0-usb0-gateway"
 sys.path.insert(0, str(ROOT / "script/lib"))
 
 import build_assets  # noqa: E402
 
 SHELL_HARNESS = r'''
 bb() {
-    if [ "$1" = cat ]; then
-        printf '%s\n' "$MOCK_CMDLINE"
+    if [ "$*" = "cat /proc/cmdline" ]; then
+        printf '%s\n' "$BOOT_ARGUMENTS"
     else
         command "$@"
     fi
 }
-log_console() { :; }
+log_console() { printf '%s\n' "$*" >&2; }
 BB=bb
-RNDIS_IFACE=usb0
-INGRESS_IFACE=eth0
-HOST_LINK_HOST_IPV4=192.168.100.2
-HOST_LINK_GUEST_IPV4=192.168.100.1
-NFT_TABLE=thrurndis
-. "$1"
+. "$1$PORT_FORWARDING_MODULE"
+'''
+
+NFT_HARNESS = r'''
+load_netfilter_modules() { :; }
+
+# Keep only the rules submitted in the gateway's transaction. The list commands
+# return that set or chain in the format used by nft's status checks.
+nft() {
+    case "$*" in
+        "delete table ip thrurndis") rm -f "$NFT_RULESET"; return ;;
+        "-f -")
+            [ "$NFT_INSTALL_FAIL" = 0 ] || return 1
+            tee "$NFT_RULESET"
+            return
+            ;;
+        "list set ip thrurndis thrurndis_forwarded_ports")
+            section="set thrurndis_forwarded_ports" ;;
+        "list chain ip thrurndis "*) section="chain $5" ;;
+        *) return 1 ;;
+    esac
+    awk -v section="$section {" '
+        index($0, section) { found = 1 }
+        found {
+            sub(/ counter /, " counter packets 0 bytes 0 ")
+            sub(/ct state new,established/, "ct state established,new")
+            print
+            if ($1 == "}") { exit }
+        }
+        END { exit !found }
+    ' "$NFT_RULESET"
+}
+'''
+
+GATEWAY_HARNESS = r'''
+# Model a present host link and a completed usb0 DHCP lease. DNS selection and
+# the nftables transaction are exercised separately from kernel side effects.
+wait_for_interface() { [ "$1" = eth0 ]; }
+interface_has_ipv4_cidr() { [ "$*" = "eth0 192.168.100.1/24" ]; }
+ensure_rndis_gateway() { [ "$1" = usb0 ] && printf '192.168.42.1'; }
+rndis_dns_server() { printf '192.168.42.1'; }
+interface_ipv4_address() { [ "$1" = usb0 ] && printf '192.168.42.2'; }
+enable_ipv4_forwarding() { :; }
+install_policy_route() { [ "$1" = 192.168.42.1 ]; }
+clear_gateway_state() { nft delete table ip "$NFT_TABLE"; }
+gateway_status() { [ "$USB0_STILL_PRESENT" = 1 ]; }
+gateway_up
 '''
 
 
-def run_module(
-    probe: str,
+def run_guest_shell(
     *,
-    cmdline: str,
-    states: str = "",
-    rule_mutation: str = "",
+    ports: str = "",
+    install_failure: bool = False,
+    usb0_still_present: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["/bin/sh", "-c", SHELL_HARNESS + probe, "sh", str(MODULE)],
-        check=False,
-        text=True,
-        capture_output=True,
-        env={
-            **os.environ,
-            "MOCK_CMDLINE": cmdline,
-            "MOCK_CT_STATES": states,
-            "MOCK_RULE_MUTATION": rule_mutation,
-        },
-    )
+    gateway = GATEWAY.read_text()
+    settings = gateway[gateway.index("INGRESS_IFACE="):gateway.index("log() {")]
+    functions = gateway[
+        gateway.index("announce_route_ready() {"):
+        gateway.index('\ncase "${1:-up}" in')
+    ]
+    functions = functions.replace("/tmp/thrurndis-pf-rules.err", '"$NFT_STATUS_LOG"')
+    functions = functions.replace("/tmp/thrurndis-gateway-status.err", '"$GATEWAY_STATUS_LOG"')
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        build_assets.install_project_files(root, {})
+        return subprocess.run(
+            ["/bin/sh", "-c", settings + SHELL_HARNESS + functions + NFT_HARNESS + GATEWAY_HARNESS,
+             "sh", str(root)],
+            text=True,
+            capture_output=True,
+            env={
+                **os.environ,
+                "BOOT_ARGUMENTS": f"console=hvc0 thrurndis.port_forward={ports}" if ports else "console=hvc0",
+                "NFT_RULESET": str(root / "nftables"),
+                "NFT_STATUS_LOG": str(root / "nft-status.log"),
+                "GATEWAY_STATUS_LOG": str(root / "gateway-status.log"),
+                "NFT_INSTALL_FAIL": "1" if install_failure else "0",
+                "USB0_STILL_PRESENT": "1" if usb0_still_present else "0",
+            },
+        )
+
+
+def console_markers(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in result.stderr.splitlines() if line.startswith("THRURNDIS_")]
 
 
 class PortForwardingTests(unittest.TestCase):
-    def test_module_is_packaged_and_wired_into_the_gateway(self) -> None:
+    def test_sourced_module_is_packaged_with_project_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             owners: dict[str, str] = {}
@@ -69,222 +128,72 @@ class PortForwardingTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o644)
             self.assertEqual(owners[str(installed.relative_to(root))], "project")
 
-        gateway = (ROOT / "script/initramfs/eth0-usb0-gateway").read_text()
-        self.assertIn('. "$PORT_FORWARDING_MODULE"', gateway)
-        self.assertIn("$THRURNDIS_PF_SET_DEFINITION", gateway)
-        for code in (
-            "invalid-state",
-            "nft-unavailable",
-            "nft-install",
-            "rule-status",
-        ):
-            self.assertIn(
-                f"thrurndis_pf_announce_error_state {code}",
-                gateway,
-            )
-
-    def test_boot_argument_parser_requires_canonical_port_set(self) -> None:
-        probe = r'''
-if thrurndis_pf_load_configuration; then result=ok; else result=error; fi
-printf '%s\t%s\t%s\t%s\n' "$result" "$THRURNDIS_PF_ENABLED" \
-    "$THRURNDIS_PF_PORTS" "$THRURNDIS_PF_NFT_ELEMENTS"
-'''
-
-        cases = {
-            "console=hvc0": "ok\t0",
-            "thrurndis.tcp_port_forward=8080": "ok\t0",
-            "thrurndis.port_forward": "error\t0",
-            "thrurndis.port_forward thrurndis.port_forward=8080": "error\t0",
-            "thrurndis.port_forward=5050,6550-6557":
-                "ok\t1\t5050,6550-6557\t5050, 6550-6557",
-            "thrurndis.port_forward=6550-6557,5050": "error\t0",
-            "thrurndis.port_forward=5050,5051": "error\t0",
-            "thrurndis.port_forward=5050-5050": "error\t0",
-            "thrurndis.port_forward=05050": "error\t0",
-            "thrurndis.port_forward=6557-6550": "error\t0",
-            "thrurndis.port_forward=5050,,6550": "error\t0",
-        }
-        for command_line, expected in cases.items():
-            with self.subTest(command_line=command_line):
-                self.assertEqual(
-                    run_module(probe, cmdline=command_line).stdout.strip(),
-                    expected,
+    def test_gateway_transaction_keeps_dns_and_optional_tcp_udp_forwarding(self) -> None:
+        for ports in ("", "5050,6550-6557"):
+            with self.subTest(ports=ports):
+                result = run_guest_shell(ports=ports)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pending = f"pending:{ports}" if ports else "inactive"
+                active = f"active:{ports}" if ports else "inactive"
+                self.assertEqual(console_markers(result), [
+                    "THRURNDIS_RNDIS_ROUTE_READY=0",
+                    "THRURNDIS_RNDIS_IPV4=",
+                    f"THRURNDIS_PORT_FORWARD_STATE={pending}",
+                    "THRURNDIS_RNDIS_IPV4=192.168.42.2",
+                    "THRURNDIS_RNDIS_ROUTE_READY=1",
+                    f"THRURNDIS_PORT_FORWARD_STATE={active}",
+                ])
+                ruleset = result.stdout
+                self.assertEqual(ruleset.count("table ip thrurndis {"), 1)
+                for protocol in ("tcp", "udp"):
+                    self.assertIn(
+                        f'ip saddr 192.168.100.2/32 iifname "eth0" ip daddr 192.168.100.1 '
+                        f'{protocol} dport 53 dnat to 192.168.42.1\n',
+                        ruleset,
+                    )
+                self.assertIn('ip saddr 192.168.100.2/32 iifname "eth0" oifname "usb0" accept\n', ruleset)
+                self.assertIn('ip saddr 192.168.100.2/32 iifname "eth0" oifname "usb0" masquerade\n', ruleset)
+                self.assertIn(
+                    'ip daddr 192.168.100.2/32 iifname "usb0" oifname "eth0" '
+                    'ct state established,related accept\n',
+                    ruleset,
                 )
 
-    def test_rule_fragments_share_one_tcp_udp_interval_set(self) -> None:
-        probe = r'''
-thrurndis_pf_prepare_nft_rules || exit 1
-printf '%s\n%s\n%s\n%s\n' "$THRURNDIS_PF_SET_DEFINITION" \
-    "$THRURNDIS_PF_PREROUTING_RULES" "$THRURNDIS_PF_FORWARD_RULES" \
-    "$THRURNDIS_PF_POSTROUTING_RULES"
-'''
-        result = run_module(
-            probe,
-            cmdline="thrurndis.port_forward=5050,6550-6557",
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("type inet_service", result.stdout)
-        self.assertIn("flags interval", result.stdout)
-        self.assertIn("elements = { 5050, 6550-6557 }", result.stdout)
-        for protocol in ("tcp", "udp"):
-            self.assertGreaterEqual(
-                result.stdout.count(
-                    f"{protocol} dport @thrurndis_forwarded_ports"
-                ),
-                3,
-            )
-        self.assertNotIn("dnat to 192.168.100.2:", result.stdout)
+                if not ports:
+                    self.assertNotIn("inet_service", ruleset)
+                    self.assertNotIn('iifname "usb0" tcp dport', ruleset)
+                    self.assertNotIn('iifname "usb0" udp dport', ruleset)
+                    continue
 
-    def test_rule_status_fails_when_udp_rules_are_missing(self) -> None:
-        probe = r'''
-thrurndis_pf_prepare_nft_rules || exit 1
-nft() {
-    case "$2" in
-        set) printf '%s\n' "$THRURNDIS_PF_SET_DEFINITION" ;;
-        chain)
-            case "$5" in
-                prerouting) printf '%s\n' "$THRURNDIS_PF_PREROUTING_RULES" ;;
-                forward) printf '%s\n' "$THRURNDIS_PF_FORWARD_RULES" ;;
-                postrouting) printf '%s\n' "$THRURNDIS_PF_POSTROUTING_RULES" ;;
-            esac | "$BB" grep -v "udp dport"
-            ;;
-    esac
-}
-thrurndis_pf_rules_ready
-'''
-        result = run_module(
-            probe,
-            cmdline="thrurndis.port_forward=5050,6550-6557",
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("missing udp", result.stdout)
+                self.assertEqual(ruleset.count("type inet_service"), 1)
+                self.assertIn("flags interval", ruleset)
+                self.assertIn("elements = { 5050, 6550-6557 }", ruleset)
+                for protocol in ("tcp", "udp"):
+                    port_match = f"{protocol} dport @thrurndis_forwarded_ports"
+                    host_link = 'iifname "usb0" oifname "eth0" ip daddr 192.168.100.2'
+                    self.assertIn(f'iifname "usb0" {port_match} counter dnat to 192.168.100.2\n', ruleset)
+                    self.assertIn(f'{host_link} {port_match} ct state new,established counter accept\n', ruleset)
+                    self.assertIn(f'{host_link} {port_match} counter snat to 192.168.100.1\n', ruleset)
 
-    def test_inactive_rule_status_rejects_direct_forwarding_rules(self) -> None:
-        probe = r'''
-nft() {
-    case "$2" in
-        set) return 1 ;;
-        chain)
-            case "$MOCK_RULE_MUTATION:$5" in
-                prerouting:prerouting)
-                    printf '%s\n' 'iifname "usb0" tcp dport 8080 counter dnat to 192.168.100.2'
-                    ;;
-                forward:forward)
-                    printf '%s\n' 'iifname "usb0" oifname "eth0" ip daddr 192.168.100.2 tcp dport 8080 ct state new,established counter accept'
-                    ;;
-                postrouting:postrouting)
-                    printf '%s\n' 'iifname "usb0" oifname "eth0" ip daddr 192.168.100.2 tcp dport 8080 counter snat to 192.168.100.1'
-                    ;;
-            esac
-            ;;
-    esac
-}
-thrurndis_pf_rules_ready
-'''
-        expected_errors = {
-            "prerouting": "unexpected port forwarding DNAT rule",
-            "forward": "unexpected port forwarding allow rule",
-            "postrouting": "unexpected port forwarding SNAT rule",
-        }
-        for rule_mutation, expected_error in expected_errors.items():
-            with self.subTest(rule_mutation=rule_mutation):
-                result = run_module(
-                    probe,
-                    cmdline="console=hvc0",
-                    rule_mutation=rule_mutation,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(expected_error, result.stdout)
+    def test_gateway_reports_failed_nftables_installation(self) -> None:
+        result = run_guest_shell(ports="8080", install_failure=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(console_markers(result), [
+            "THRURNDIS_RNDIS_ROUTE_READY=0",
+            "THRURNDIS_RNDIS_IPV4=",
+            "THRURNDIS_PORT_FORWARD_STATE=pending:8080",
+            "THRURNDIS_PORT_FORWARD_STATE=error:nft-install",
+        ])
 
-    def test_rule_status_rejects_wrong_rule_targets(self) -> None:
-        probe = r'''
-thrurndis_pf_prepare_nft_rules || exit 1
-nft() {
-    case "$2" in
-        set) printf '%s\n' "$THRURNDIS_PF_SET_DEFINITION" ;;
-        chain)
-            case "$5" in
-                prerouting)
-                    case "$MOCK_RULE_MUTATION" in
-                        prerouting-address)
-                            printf '%s\n' "$THRURNDIS_PF_PREROUTING_RULES" |
-                                "$BB" sed 's/192\.168\.100\.2/192.168.100.20/g'
-                            ;;
-                        prerouting-port)
-                            printf '%s\n' "$THRURNDIS_PF_PREROUTING_RULES" |
-                                "$BB" sed 's/dnat to 192\.168\.100\.2/dnat to 192.168.100.2:5050/g'
-                            ;;
-                        *) printf '%s\n' "$THRURNDIS_PF_PREROUTING_RULES" ;;
-                    esac
-                    ;;
-                forward)
-                    if [ "$MOCK_RULE_MUTATION" = forward-address ]; then
-                        printf '%s\n' "$THRURNDIS_PF_FORWARD_RULES" |
-                            "$BB" sed 's/192\.168\.100\.2/192.168.100.20/g'
-                    else
-                        printf '%s\n' "$THRURNDIS_PF_FORWARD_RULES"
-                    fi
-                    ;;
-                postrouting)
-                    if [ "$MOCK_RULE_MUTATION" = postrouting-address ]; then
-                        printf '%s\n' "$THRURNDIS_PF_POSTROUTING_RULES" |
-                            "$BB" sed 's/192\.168\.100\.1/192.168.100.10/g'
-                    else
-                        printf '%s\n' "$THRURNDIS_PF_POSTROUTING_RULES"
-                    fi
-                    ;;
-            esac
-            ;;
-    esac
-}
-thrurndis_pf_rules_ready
-'''
-        expected_errors = {
-            "prerouting-address": "without port translation",
-            "prerouting-port": "without port translation",
-            "forward-address": "missing tcp forward allow",
-            "postrouting-address": "missing tcp SNAT",
-        }
-        for rule_mutation, expected_error in expected_errors.items():
-            with self.subTest(rule_mutation=rule_mutation):
-                result = run_module(
-                    probe,
-                    cmdline="thrurndis.port_forward=5050,6550-6557",
-                    rule_mutation=rule_mutation,
-                )
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(expected_error, result.stdout)
+    def test_gateway_withholds_readiness_if_usb0_disappears_during_setup(self) -> None:
+        result = run_guest_shell(ports="8080", usb0_still_present=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(console_markers(result), [
+            "THRURNDIS_RNDIS_ROUTE_READY=0",
+            "THRURNDIS_RNDIS_IPV4=",
+            "THRURNDIS_PORT_FORWARD_STATE=pending:8080",
+        ])
 
-    def test_rule_status_requires_exact_connection_states(self) -> None:
-        probe = r'''
-thrurndis_pf_prepare_nft_rules || exit 1
-nft() {
-    case "$2" in
-        set) printf '%s\n' "$THRURNDIS_PF_SET_DEFINITION" ;;
-        chain)
-            case "${5:-}" in
-                prerouting) printf '%s\n' "$THRURNDIS_PF_PREROUTING_RULES" ;;
-                forward) printf '%s\n' "$THRURNDIS_PF_FORWARD_RULES" |
-                    "$BB" sed "s/ct state new,established/ct state $MOCK_CT_STATES/g" ;;
-                postrouting) printf '%s\n' "$THRURNDIS_PF_POSTROUTING_RULES" ;;
-            esac
-            ;;
-    esac
-}
-thrurndis_pf_rules_ready
-'''
-        command_line = "thrurndis.port_forward=5050,6550-6557"
-        cases = {
-            "established": False,
-            "new,established,related": False,
-            "new,established": True,
-            "established,new": True,
-        }
-        for states, expected in cases.items():
-            with self.subTest(states=states):
-                result = run_module(
-                    probe,
-                    cmdline=command_line,
-                    states=states,
-                )
-                self.assertEqual(result.returncode == 0, expected, result.stdout)
+
+if __name__ == "__main__":
+    unittest.main()

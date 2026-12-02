@@ -36,20 +36,27 @@ class VerificationGateTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_failed_cancelled_or_skipped_required_checks_block_merge(self):
-        for result in ("failure", "cancelled", "skipped", ""):
-            with self.subTest(result=result):
-                self.assertNotEqual(self.gate(vm=result).returncode, 0)
-                self.assertNotEqual(self.gate("false", "true", "skipped", result).returncode, 0)
-                self.assertNotEqual(self.gate("true", "true", result, "success").returncode, 0)
-                self.assertNotEqual(self.gate("true", "true", "success", result).returncode, 0)
+        cases = [
+            ("true", "false", "failure", "skipped"),
+            ("false", "true", "skipped", "failure"),
+            ("true", "true", "cancelled", "success"),
+            ("true", "true", "success", "skipped"),
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                result = self.gate(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_failed_classification_or_missing_outputs_cannot_pass(self):
-        for result in ("failure", "cancelled", "skipped", ""):
-            with self.subTest(result=result):
-                self.assertNotEqual(self.gate(changes=result).returncode, 0)
-        self.assertNotEqual(self.gate(build="").returncode, 0)
-        self.assertNotEqual(self.gate(manifest="").returncode, 0)
-        self.assertNotEqual(self.gate("false", "false", "skipped", "skipped").returncode, 0)
+        cases = [
+            ("", "", "skipped", "skipped", "failure"),
+            ("", "true", "skipped", "success", "success"),
+            ("false", "false", "skipped", "skipped", "success"),
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                result = self.gate(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

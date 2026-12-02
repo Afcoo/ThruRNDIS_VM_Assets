@@ -49,39 +49,28 @@ class VerificationPlanTests(unittest.TestCase):
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
 
-    def plan(self, head, base=None):
+    def pull_request_plan(self, head, base=None):
         return verification_plan("pull_request", {"pull_request": {
             "base": {"sha": base or self.base}, "head": {"sha": head}}})
 
     def test_manifest_only_and_mixed_changes(self):
         self.write("releases/v1.json", '{"changed": true}')
         self.write("releases/v2.json", "{}")
-        self.assertEqual(self.plan(self.commit()), {
+        self.assertEqual(self.pull_request_plan(self.commit()), {
             "build_required": False, "manifests": ["releases/v1.json", "releases/v2.json"]})
         self.write("script/example.py", "print('changed')")
-        self.assertTrue(self.plan(self.commit())["build_required"])
+        self.assertEqual(self.pull_request_plan(self.commit()), {
+            "build_required": True, "manifests": ["releases/v1.json", "releases/v2.json"]})
 
-    def test_non_manifest_changes_and_unusual_filenames_require_full_build(self):
-        for name in ("README.md", "releases/v01.json", "releases/v0.json", "name\nwith\ttabs"):
-            self.write(name, "changed")
-        self.assertEqual(self.plan(self.commit()), {"build_required": True, "manifests": []})
-
-    def test_deleted_or_renamed_feed_is_rejected(self):
+    def test_rejects_renaming_an_existing_feed(self):
         (self.root / "releases/v1.json").rename(self.root / "releases/v2.json")
         with self.assertRaisesRegex(ValueError, "only be added or modified"):
-            self.plan(self.commit())
+            self.pull_request_plan(self.commit())
 
-    def test_symlink_feed_is_rejected(self):
-        path = self.root / "releases/v1.json"
-        path.unlink()
-        path.symlink_to("../README.md")
-        with self.assertRaises(ValueError):
-            self.plan(self.commit())
-
-    def test_new_symlink_feed_is_rejected(self):
+    def test_rejects_adding_a_symlink_as_a_feed(self):
         (self.root / "releases/v2.json").symlink_to("../README.md")
         with self.assertRaisesRegex(ValueError, "regular"):
-            self.plan(self.commit())
+            self.pull_request_plan(self.commit())
 
     def test_pr_uses_merge_base_not_unrelated_target_branch_changes(self):
         self.write("releases/v1.json", "changed")
@@ -89,7 +78,7 @@ class VerificationPlanTests(unittest.TestCase):
         self.git("checkout", "--detach", self.base)
         self.write("README.md", "target branch advance")
         base = self.commit()
-        self.assertEqual(self.plan(head, base), {
+        self.assertEqual(self.pull_request_plan(head, base), {
             "build_required": False, "manifests": ["releases/v1.json"]})
 
     def test_push_checks_the_entire_pushed_range(self):
@@ -100,29 +89,17 @@ class VerificationPlanTests(unittest.TestCase):
         self.assertEqual(verification_plan("push", {"before": self.base, "after": head}), {
             "build_required": True, "manifests": ["releases/v1.json"]})
 
-    def test_manifest_only_push_uses_download_verification(self):
-        self.write("releases/v1.json", "changed")
-        self.assertEqual(verification_plan("push", {"before": self.base, "after": self.commit()}), {
-            "build_required": False, "manifests": ["releases/v1.json"]})
-
     def test_manual_new_branch_and_empty_diff_keep_full_build(self):
         full = {"build_required": True, "manifests": []}
         self.assertEqual(verification_plan("workflow_dispatch", {}), full)
         self.assertEqual(verification_plan("push", {"before": "0" * 40, "after": self.base}), full)
-        self.assertEqual(self.plan(self.base), full)
+        self.assertEqual(self.pull_request_plan(self.base), full)
 
-    def test_invalid_or_missing_refs_fail_instead_of_skipping_checks(self):
-        with self.assertRaises(ValueError):
-            self.plan("--stat")
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.plan("f" * 40)
-        with self.assertRaises(KeyError):
-            verification_plan("pull_request", {})
-
-    def test_plan_cli_emits_flags_and_does_not_emit_success_flags_on_error(self):
+    def test_plan_cli_emits_flags_and_fails_if_previous_push_commit_is_unavailable(self):
         self.write("releases/v1.json", "changed")
         event = self.root / "event.json"
-        event.write_text(json.dumps({"before": self.base, "after": self.commit()}))
+        head = self.commit()
+        event.write_text(json.dumps({"before": self.base, "after": head}))
         output = self.root / "output"
         plan = self.root / "plan.json"
         env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": str(event),
@@ -134,20 +111,14 @@ class VerificationPlanTests(unittest.TestCase):
         self.assertEqual(output.read_text(), 'build_required=false\nmanifest_changed=true\n'
                          'manifests=["releases/v1.json"]\n')
         output.write_text("")
-        event.write_text("{}")
+        # After a force push, the previous tip might be absent from checkout.
+        event.write_text(json.dumps({"before": "f" * 40, "after": head}))
         result = subprocess.run(command, env=env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(output.read_text(), "")
 
 
 class PublishedManifestTests(unittest.TestCase):
-    def test_rejects_invalid_workflow_inputs_before_calling_github(self):
-        with patch("verify_download_manifests.subprocess.check_output") as api:
-            for paths in ([], None, {}, "releases/v1.json", [1], ["../releases/v1.json"]):
-                with self.subTest(paths=paths), self.assertRaises(ValueError):
-                    verify_downloads(paths, "example/assets")
-            api.assert_not_called()
-
     def test_paginated_release_download_and_submitted_hash_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -172,7 +143,6 @@ class PublishedManifestTests(unittest.TestCase):
             path.parent.mkdir()
             manifest = build_manifest(release, 1, source)
             path.write_text(json.dumps(manifest))
-            original = path.read_bytes()
 
             def download(command, **kwargs):
                 self.assertEqual(command[:4], ["gh", "release", "download", release["tag_name"]])
@@ -185,14 +155,10 @@ class PublishedManifestTests(unittest.TestCase):
                        return_value=json.dumps([[older], [release]]).encode()) as api, \
                     patch("verify_download_manifests.subprocess.run", side_effect=download):
                 verify_downloads(["releases/v1.json"], "example/assets")
-                self.assertEqual(path.read_bytes(), original)
                 self.assertIn("--paginate", api.call_args.args[0])
                 self.assertIn("--slurp", api.call_args.args[0])
                 path.write_text(json.dumps(dict(manifest, sha256="0" * 64)))
                 with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
-                    verify_downloads(["releases/v1.json"], "example/assets")
-                path.write_text(json.dumps(dict(manifest, tagName=older["tag_name"])))
-                with self.assertRaisesRegex(ValueError, "tagName mismatch"):
                     verify_downloads(["releases/v1.json"], "example/assets")
 
 

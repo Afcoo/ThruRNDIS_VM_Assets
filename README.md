@@ -52,11 +52,19 @@ Before VM start, the app can optionally append
 `thrurndis.port_forward=<ports>` to the kernel command line. The value uses
 commas for individual entries and hyphens for inclusive ranges, for example
 `5050,6550-6557`. The sourced `port-forwarding` module validates the
-canonical expression and prepares one `inet_service` interval set plus paired
-TCP and UDP DNAT, forward, and SNAT rule fragments. `eth0-usb0-gateway`
-includes them in its single owned `thrurndis` nftables transaction. DNAT
-changes only the destination address to `192.168.100.2`, preserving the
-original destination port. The value is immutable for that VM boot.
+canonical expression and prepares one `inet_service` interval set shared by
+TCP and UDP in both directions. `eth0-usb0-gateway` installs the rules in its
+single owned `thrurndis` nftables transaction. The port list is fixed for that
+VM boot.
+
+- Traffic arriving on `usb0` at a configured port is forwarded to the same
+  port on the Mac at `192.168.100.2`. The guest uses `192.168.100.1` as the
+  source address for this direction.
+- Traffic from the Mac at `192.168.100.2` arriving on `eth0` at
+  `192.168.100.1` and a configured port is forwarded to the same port on the
+  RNDIS device. The device address comes from the live `usb0` default route.
+  This direction uses the guest's host-link policy route and masquerade.
+  TCP and UDP port 53 at `192.168.100.1` are handled first by the DHCP DNS proxy.
 
 The machine-readable console contract is line-oriented:
 
@@ -85,8 +93,8 @@ included.
 `THRURNDIS_PORT_FORWARD_STATE=error:<code>` reports an invalid boot value or
 failed rule setup. Current codes are `invalid-state`, `nft-unavailable`,
 `nft-install`, and `rule-status`. `pending` means the boot configuration is
-valid but the RNDIS gateway is not ready; `active` is emitted only after the
-matching rules pass the guest's exact status checks.
+valid and the guest is waiting for gateway readiness. The guest emits
+`active` after both directions pass its rule checks.
 
 ### Initramfs boot responsibilities
 

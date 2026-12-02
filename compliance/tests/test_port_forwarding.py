@@ -65,12 +65,11 @@ nft() {
 '''
 
 GATEWAY_HARNESS = r'''
-# Model a present host link and a completed usb0 DHCP lease. DNS selection and
-# the nftables transaction are exercised separately from kernel side effects.
+# Model a present host link and a usb0 DHCP lease with separate gateway and DNS addresses.
 wait_for_interface() { [ "$1" = eth0 ]; }
 interface_has_ipv4_cidr() { [ "$*" = "eth0 192.168.100.1/24" ]; }
 ensure_rndis_gateway() { [ "$1" = usb0 ] && printf '192.168.42.1'; }
-rndis_dns_server() { printf '192.168.42.1'; }
+rndis_dns_server() { printf '192.168.42.53'; }
 interface_ipv4_address() { [ "$1" = usb0 ] && printf '192.168.42.2'; }
 enable_ipv4_forwarding() { :; }
 ip() {
@@ -135,7 +134,7 @@ class PortForwardingTests(unittest.TestCase):
             self.assertEqual(owners[str(installed.relative_to(root))], "project")
 
     def test_gateway_transaction_keeps_dns_and_optional_tcp_udp_forwarding(self) -> None:
-        for ports in ("", "5050,6550-6557"):
+        for ports in ("", "53,5050,6550-6557"):
             with self.subTest(ports=ports):
                 result = run_guest_shell(ports=ports)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -158,12 +157,20 @@ class PortForwardingTests(unittest.TestCase):
                 )
                 ruleset = result.stdout
                 self.assertEqual(ruleset.count("table ip thrurndis {"), 1)
+                gateway_ingress = 'iifname "eth0" ip daddr 192.168.100.1'
                 for protocol in ("tcp", "udp"):
-                    self.assertIn(
-                        f'ip saddr 192.168.100.2/32 iifname "eth0" ip daddr 192.168.100.1 '
-                        f'{protocol} dport 53 dnat to 192.168.42.1\n',
-                        ruleset,
+                    dns_rule = (
+                        f"ip saddr 192.168.100.2/32 {gateway_ingress} "
+                        f"{protocol} dport 53 dnat to 192.168.42.53\n"
                     )
+                    self.assertIn(dns_rule, ruleset)
+                    if ports:
+                        device_forward = (
+                            f"ip saddr 192.168.100.2 {gateway_ingress} "
+                            f"{protocol} dport @thrurndis_forwarded_ports counter dnat to 192.168.42.1\n"
+                        )
+                        self.assertIn(device_forward, ruleset)
+                        self.assertLess(ruleset.index(dns_rule), ruleset.index(device_forward))
                 self.assertIn('ip saddr 192.168.100.2/32 iifname "eth0" oifname "usb0" accept\n', ruleset)
                 self.assertIn('ip saddr 192.168.100.2/32 iifname "eth0" oifname "usb0" masquerade\n', ruleset)
                 self.assertIn(
@@ -176,11 +183,12 @@ class PortForwardingTests(unittest.TestCase):
                     self.assertNotIn("inet_service", ruleset)
                     self.assertNotIn('iifname "usb0" tcp dport', ruleset)
                     self.assertNotIn('iifname "usb0" udp dport', ruleset)
+                    self.assertNotIn("dnat to 192.168.42.1", ruleset)
                     continue
 
                 self.assertEqual(ruleset.count("type inet_service"), 1)
                 self.assertIn("flags interval", ruleset)
-                self.assertIn("elements = { 5050, 6550-6557 }", ruleset)
+                self.assertIn("elements = { 53, 5050, 6550-6557 }", ruleset)
                 for protocol in ("tcp", "udp"):
                     port_match = f"{protocol} dport @thrurndis_forwarded_ports"
                     host_link = 'iifname "usb0" oifname "eth0" ip daddr 192.168.100.2'

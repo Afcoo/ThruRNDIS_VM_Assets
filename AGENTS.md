@@ -91,7 +91,12 @@ they are not host-side setup scripts and are not run by the macOS app.
   and fixed rules to the `thrurndis` nftables table for that VM boot. TCP and
   UDP packets whose destination port belongs to that set are DNATed to host
   `192.168.100.2` without port translation, admitted only on
-  `usb0 -> eth0`, and SNATed to guest `192.168.100.1`. The guest emits
+  `usb0 -> eth0`, and SNATed to guest `192.168.100.1`. The same set matches
+  TCP and UDP requests from `192.168.100.2` arriving on `eth0` at
+  `192.168.100.1`. After the DNS proxy gets priority for port 53, the guest
+  DNATs matching requests to the current `usb0` IPv4 default gateway without
+  port translation and uses the host-link policy route and masquerade.
+  Readiness requires both paths to match the live gateway state. The guest emits
   `THRURNDIS_PORT_FORWARD_STATE=inactive`,
   `pending:<ports>`, `active:<ports>`, or
   `error:<code>` on the system console. Changing the mapping requires a new VM

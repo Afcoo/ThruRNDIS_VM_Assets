@@ -6,7 +6,7 @@ BB=/usr/bin/busybox
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin
 export PATH
 
-INGRESS_IFACE=${THRURNDIS_VZNAT_IFACE:-eth0}
+HOST_LINK_IFACE=${THRURNDIS_VZNAT_IFACE:-eth0}
 RNDIS_IFACE=${THRURNDIS_RNDIS_IFACE:-usb0}
 TABLE_ID=${THRURNDIS_RNDIS_ROUTE_TABLE:-100}
 RULE_PRIORITY=${THRURNDIS_RNDIS_ROUTE_PRIORITY:-1000}
@@ -21,6 +21,12 @@ HOST_LINK_GUEST_CIDR=192.168.100.1/24
 HOST_LINK_HOST_IPV4=192.168.100.2
 HOST_LINK_HOST_CIDR=192.168.100.2/32
 PORT_FORWARDING_MODULE=/usr/local/libexec/thrurndis/port-forwarding
+
+# nftables interface matches from the VM guest perspective.
+NFT_HOST_LINK_INGRESS="iifname \"$HOST_LINK_IFACE\""
+NFT_HOST_LINK_EGRESS="oifname \"$HOST_LINK_IFACE\""
+NFT_RNDIS_INGRESS="iifname \"$RNDIS_IFACE\""
+NFT_RNDIS_EGRESS="oifname \"$RNDIS_IFACE\""
 
 log() {
     echo "thrurndis-gateway: $*" >/dev/kmsg 2>/dev/null || true
@@ -324,7 +330,7 @@ enable_ipv4_forwarding() {
     if [ -w /proc/sys/net/ipv4/ip_forward ]; then
         echo 1 >/proc/sys/net/ipv4/ip_forward 2>/dev/null || true
     fi
-    for filter in all "$INGRESS_IFACE" "$RNDIS_IFACE"; do
+    for filter in all "$HOST_LINK_IFACE" "$RNDIS_IFACE"; do
         path="/proc/sys/net/ipv4/conf/$filter/rp_filter"
         [ -w "$path" ] && echo 0 >"$path" 2>/dev/null || true
     done
@@ -348,7 +354,7 @@ has_ingress_policy_rule() {
     expected_source=$1
     ip rule show 2>/dev/null | $BB awk \
         -v expected_source="$expected_source" \
-        -v expected_interface="$INGRESS_IFACE" \
+        -v expected_interface="$HOST_LINK_IFACE" \
         -v expected_table="$TABLE_ID" '
         {
             source_matches = 0
@@ -392,22 +398,23 @@ install_policy_route() {
 
     delete_policy_rule
     if ip rule add priority "$RULE_PRIORITY" from "$HOST_LINK_HOST_CIDR" \
-        iif "$INGRESS_IFACE" table "$TABLE_ID" \
+        iif "$HOST_LINK_IFACE" table "$TABLE_ID" \
         2>/tmp/thrurndis-policy-rule.err; then
         ip route flush cache 2>/dev/null || true
-        log_console "configured ingress policy route: from $HOST_LINK_HOST_CIDR iif $INGRESS_IFACE lookup $TABLE_ID via $rndis_gateway dev $RNDIS_IFACE"
+        log_console "configured ingress policy route: from $HOST_LINK_HOST_CIDR iif $HOST_LINK_IFACE lookup $TABLE_ID via $rndis_gateway dev $RNDIS_IFACE"
         return 0
     fi
 
     output=$($BB cat /tmp/thrurndis-policy-rule.err 2>/dev/null || true)
-    log_console "failed to install ingress policy rule for $HOST_LINK_HOST_CIDR on $INGRESS_IFACE: ${output}"
+    log_console "failed to install ingress policy rule for $HOST_LINK_HOST_CIDR on $HOST_LINK_IFACE: ${output}"
     return 1
 }
 
 install_nftables() {
-    rndis_dns=$1
+    rndis_gateway=$1
+    rndis_dns=$2
 
-    if ! thrurndis_pf_prepare_nft_rules; then
+    if ! thrurndis_pf_prepare_nft_rules "$rndis_gateway"; then
         log_console "refusing to install nftables with invalid port forwarding boot configuration"
         thrurndis_pf_announce_error_state invalid-state || true
         return 1
@@ -424,33 +431,34 @@ install_nftables() {
     load_netfilter_modules
 
     nft delete table ip "$NFT_TABLE" 2>/dev/null || true
+    # Give the gateway's DNS proxy priority if the port set includes 53.
     if nft -f - <<EOF_NFT
 table ip $NFT_TABLE {
     $THRURNDIS_PF_SET_DEFINITION
 
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
+        ip saddr $HOST_LINK_HOST_CIDR $NFT_HOST_LINK_INGRESS ip daddr $HOST_LINK_GUEST_IPV4 udp dport 53 dnat to $rndis_dns
+        ip saddr $HOST_LINK_HOST_CIDR $NFT_HOST_LINK_INGRESS ip daddr $HOST_LINK_GUEST_IPV4 tcp dport 53 dnat to $rndis_dns
         $THRURNDIS_PF_PREROUTING_RULES
-        ip saddr $HOST_LINK_HOST_CIDR iifname "$INGRESS_IFACE" ip daddr $HOST_LINK_GUEST_IPV4 udp dport 53 dnat to $rndis_dns
-        ip saddr $HOST_LINK_HOST_CIDR iifname "$INGRESS_IFACE" ip daddr $HOST_LINK_GUEST_IPV4 tcp dport 53 dnat to $rndis_dns
     }
 
     chain forward {
         type filter hook forward priority 0; policy drop;
         $THRURNDIS_PF_FORWARD_RULES
-        ip saddr $HOST_LINK_HOST_CIDR iifname "$INGRESS_IFACE" oifname "$RNDIS_IFACE" accept
-        ip daddr $HOST_LINK_HOST_CIDR iifname "$RNDIS_IFACE" oifname "$INGRESS_IFACE" ct state established,related accept
+        ip saddr $HOST_LINK_HOST_CIDR $NFT_HOST_LINK_INGRESS $NFT_RNDIS_EGRESS accept
+        ip daddr $HOST_LINK_HOST_CIDR $NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS ct state established,related accept
     }
 
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
         $THRURNDIS_PF_POSTROUTING_RULES
-        ip saddr $HOST_LINK_HOST_CIDR iifname "$INGRESS_IFACE" oifname "$RNDIS_IFACE" masquerade
+        ip saddr $HOST_LINK_HOST_CIDR $NFT_HOST_LINK_INGRESS $NFT_RNDIS_EGRESS masquerade
     }
 }
 EOF_NFT
     then
-        if ! thrurndis_pf_rules_ready >/tmp/thrurndis-pf-rules.err 2>&1; then
+        if ! thrurndis_pf_rules_ready "$rndis_gateway" >/tmp/thrurndis-pf-rules.err 2>&1; then
             output=$($BB tail -n 8 /tmp/thrurndis-pf-rules.err 2>/dev/null | $BB tr '\n' ' ' || true)
             log_console "TCP and UDP port forwarding rule status is incomplete after nftables setup: ${output}"
             if [ "$THRURNDIS_PF_ENABLED" -eq 1 ]; then
@@ -458,7 +466,7 @@ EOF_NFT
             fi
             return 1
         fi
-        log_console "configured nftables host-link-to-RNDIS masquerade and DNS proxy: $HOST_LINK_HOST_CIDR on $INGRESS_IFACE, $HOST_LINK_GUEST_IPV4:53 -> $rndis_dns:53 on $RNDIS_IFACE"
+        log_console "configured nftables host-link-to-RNDIS masquerade and DNS proxy: $HOST_LINK_HOST_CIDR on $HOST_LINK_IFACE, $HOST_LINK_GUEST_IPV4:53 -> $rndis_dns:53 on $RNDIS_IFACE"
         if [ "$THRURNDIS_PF_ENABLED" -eq 1 ]; then
             log_console "configured TCP and UDP port forwarding without port translation: $THRURNDIS_PF_PORTS"
         fi
@@ -494,14 +502,14 @@ gateway_up() {
     thrurndis_pf_announce_pending_state || true
     clear_gateway_state
 
-    if ! wait_for_interface "$INGRESS_IFACE" 1; then
-        log_console "VZNAT interface $INGRESS_IFACE not found"
+    if ! wait_for_interface "$HOST_LINK_IFACE" 1; then
+        log_console "VZNAT interface $HOST_LINK_IFACE not found"
         clear_gateway_state
         return 1
     fi
 
-    if ! interface_has_ipv4_cidr "$INGRESS_IFACE" "$HOST_LINK_GUEST_CIDR"; then
-        log_console "VZNAT interface $INGRESS_IFACE does not have host link $HOST_LINK_GUEST_CIDR"
+    if ! interface_has_ipv4_cidr "$HOST_LINK_IFACE" "$HOST_LINK_GUEST_CIDR"; then
+        log_console "VZNAT interface $HOST_LINK_IFACE does not have host link $HOST_LINK_GUEST_CIDR"
         clear_gateway_state
         return 1
     fi
@@ -519,13 +527,13 @@ gateway_up() {
 
     if ! enable_ipv4_forwarding \
         || ! install_policy_route "$rndis_gateway" \
-        || ! install_nftables "$rndis_dns"; then
+        || ! install_nftables "$rndis_gateway" "$rndis_dns"; then
         clear_gateway_state
         return 1
     fi
     if ! gateway_status >/tmp/thrurndis-gateway-status.err 2>&1; then
         if [ "$THRURNDIS_PF_ENABLED" -eq 1 ] \
-            && ! thrurndis_pf_rules_ready >>/tmp/thrurndis-gateway-status.err 2>&1; then
+            && ! thrurndis_pf_rules_ready "$rndis_gateway" >>/tmp/thrurndis-gateway-status.err 2>&1; then
             thrurndis_pf_announce_error_state rule-status || true
         fi
         output=$($BB tail -n 8 /tmp/thrurndis-gateway-status.err 2>/dev/null | $BB tr '\n' ' ' || true)
@@ -541,7 +549,7 @@ gateway_up() {
         return 1
     fi
 
-    log_console "gateway ready: host $HOST_LINK_HOST_CIDR -> $HOST_LINK_GUEST_CIDR on $INGRESS_IFACE -> $RNDIS_IFACE via $rndis_gateway, DNS $HOST_LINK_GUEST_IPV4:53 -> $rndis_dns:53"
+    log_console "gateway ready: host $HOST_LINK_HOST_CIDR -> $HOST_LINK_GUEST_CIDR on $HOST_LINK_IFACE -> $RNDIS_IFACE via $rndis_gateway, DNS $HOST_LINK_GUEST_IPV4:53 -> $rndis_dns:53"
     announce_rndis_ipv4 "$rndis_ipv4"
     announce_route_ready 1
     thrurndis_pf_announce_active_state || true
@@ -551,7 +559,7 @@ gateway_up() {
 gateway_down() {
     clear_gateway_state
     : >"$RNDIS_RESOLV_CONF"
-    log_console "cleared host-link-to-RNDIS gateway state for $INGRESS_IFACE -> $RNDIS_IFACE"
+    log_console "cleared host-link-to-RNDIS gateway state for $HOST_LINK_IFACE -> $RNDIS_IFACE"
     announce_route_ready 0
     announce_rndis_ipv4 ""
     thrurndis_pf_announce_pending_state || true
@@ -561,8 +569,8 @@ gateway_down() {
 gateway_status() {
     missing=0
 
-    if ! interface_has_ipv4_cidr "$INGRESS_IFACE" "$HOST_LINK_GUEST_CIDR"; then
-        echo "$INGRESS_IFACE does not have host link $HOST_LINK_GUEST_CIDR"
+    if ! interface_has_ipv4_cidr "$HOST_LINK_IFACE" "$HOST_LINK_GUEST_CIDR"; then
+        echo "$HOST_LINK_IFACE does not have host link $HOST_LINK_GUEST_CIDR"
         missing=1
     fi
 
@@ -599,7 +607,7 @@ gateway_status() {
     fi
 
     if ! has_ingress_policy_rule "$HOST_LINK_HOST_IPV4"; then
-        echo "missing ingress policy rule for host $HOST_LINK_HOST_CIDR on $INGRESS_IFACE lookup $TABLE_ID"
+        echo "missing ingress policy rule for host $HOST_LINK_HOST_CIDR on $HOST_LINK_IFACE lookup $TABLE_ID"
         missing=1
     fi
 
@@ -619,7 +627,7 @@ gateway_status() {
         if [ -n "$rndis_dns" ]; then
             if ! nft list chain ip "$NFT_TABLE" prerouting 2>/dev/null |
                 $BB grep -F "ip saddr $HOST_LINK_HOST_IPV4" |
-                $BB grep -F "iifname \"$INGRESS_IFACE\"" |
+                $BB grep -F "$NFT_HOST_LINK_INGRESS" |
                 $BB grep -F "ip daddr $HOST_LINK_GUEST_IPV4" |
                 $BB grep -F "udp dport 53" |
                 $BB grep -F "dnat to $rndis_dns" >/dev/null 2>&1; then
@@ -628,7 +636,7 @@ gateway_status() {
             fi
             if ! nft list chain ip "$NFT_TABLE" prerouting 2>/dev/null |
                 $BB grep -F "ip saddr $HOST_LINK_HOST_IPV4" |
-                $BB grep -F "iifname \"$INGRESS_IFACE\"" |
+                $BB grep -F "$NFT_HOST_LINK_INGRESS" |
                 $BB grep -F "ip daddr $HOST_LINK_GUEST_IPV4" |
                 $BB grep -F "tcp dport 53" |
                 $BB grep -F "dnat to $rndis_dns" >/dev/null 2>&1; then
@@ -638,30 +646,30 @@ gateway_status() {
         fi
         if ! nft list chain ip "$NFT_TABLE" forward 2>/dev/null |
             $BB grep -F "ip saddr $HOST_LINK_HOST_IPV4" |
-            $BB grep -F "iifname \"$INGRESS_IFACE\" oifname \"$RNDIS_IFACE\"" >/dev/null 2>&1; then
+            $BB grep -F "$NFT_HOST_LINK_INGRESS $NFT_RNDIS_EGRESS" >/dev/null 2>&1; then
             echo "missing nft forward allowlist for host $HOST_LINK_HOST_CIDR"
             missing=1
         fi
         if ! nft list chain ip "$NFT_TABLE" forward 2>/dev/null |
             $BB grep -F "ip daddr $HOST_LINK_HOST_IPV4" |
-            $BB grep -F "iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\"" |
+            $BB grep -F "$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS" |
             $BB grep -F "ct state established,related" >/dev/null 2>&1; then
             echo "missing nft return allowlist for host $HOST_LINK_HOST_CIDR"
             missing=1
         fi
         if ! nft list chain ip "$NFT_TABLE" postrouting 2>/dev/null |
             $BB grep -F "ip saddr $HOST_LINK_HOST_IPV4" |
-            $BB grep -F "iifname \"$INGRESS_IFACE\" oifname \"$RNDIS_IFACE\"" >/dev/null 2>&1; then
+            $BB grep -F "$NFT_HOST_LINK_INGRESS $NFT_RNDIS_EGRESS" >/dev/null 2>&1; then
             echo "missing nft masquerade allowlist for host $HOST_LINK_HOST_CIDR"
             missing=1
         fi
-        if ! thrurndis_pf_rules_ready; then
+        if ! thrurndis_pf_rules_ready "$rndis_gateway"; then
             missing=1
         fi
     fi
 
     if [ "$missing" -eq 0 ]; then
-        echo "ready host $HOST_LINK_HOST_CIDR -> $HOST_LINK_GUEST_CIDR on $INGRESS_IFACE -> $RNDIS_IFACE via $rndis_gateway table $TABLE_ID, DNS $HOST_LINK_GUEST_IPV4:53 -> $rndis_dns:53"
+        echo "ready host $HOST_LINK_HOST_CIDR -> $HOST_LINK_GUEST_CIDR on $HOST_LINK_IFACE -> $RNDIS_IFACE via $rndis_gateway table $TABLE_ID, DNS $HOST_LINK_GUEST_IPV4:53 -> $rndis_dns:53"
         return 0
     fi
 

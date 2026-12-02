@@ -3,10 +3,12 @@
 # shellcheck shell=sh disable=SC2034
 
 # This side-effect-free module is sourced by eth0-usb0-gateway. It requires
-# that gateway's BB, interface/address constants, NFT_TABLE, and log_console.
+# that gateway's BB, host-link addresses, nftables interface matches,
+# NFT_TABLE, and log_console.
 
 THRURNDIS_PF_BOOT_ARGUMENT_KEY=thrurndis.port_forward
 THRURNDIS_PF_SET_NAME=thrurndis_forwarded_ports
+THRURNDIS_PF_HOST_TO_GATEWAY_MATCH="ip saddr $HOST_LINK_HOST_IPV4 $NFT_HOST_LINK_INGRESS ip daddr $HOST_LINK_GUEST_IPV4"
 THRURNDIS_PF_ENABLED=0
 THRURNDIS_PF_PORTS=""
 THRURNDIS_PF_NFT_ELEMENTS=""
@@ -154,6 +156,7 @@ thrurndis_pf_load_configuration() {
 }
 
 thrurndis_pf_prepare_nft_rules() {
+    thrurndis_pf_rndis_gateway=$1
     THRURNDIS_PF_SET_DEFINITION=""
     THRURNDIS_PF_PREROUTING_RULES=""
     THRURNDIS_PF_FORWARD_RULES=""
@@ -167,12 +170,14 @@ thrurndis_pf_prepare_nft_rules() {
         flags interval
         elements = { $THRURNDIS_PF_NFT_ELEMENTS }
     }"
-    THRURNDIS_PF_PREROUTING_RULES="iifname \"$RNDIS_IFACE\" tcp dport @$THRURNDIS_PF_SET_NAME counter dnat to $HOST_LINK_HOST_IPV4
-        iifname \"$RNDIS_IFACE\" udp dport @$THRURNDIS_PF_SET_NAME counter dnat to $HOST_LINK_HOST_IPV4"
-    THRURNDIS_PF_FORWARD_RULES="iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\" ip daddr $HOST_LINK_HOST_IPV4 tcp dport @$THRURNDIS_PF_SET_NAME ct state new,established counter accept
-        iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\" ip daddr $HOST_LINK_HOST_IPV4 udp dport @$THRURNDIS_PF_SET_NAME ct state new,established counter accept"
-    THRURNDIS_PF_POSTROUTING_RULES="iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\" ip daddr $HOST_LINK_HOST_IPV4 tcp dport @$THRURNDIS_PF_SET_NAME counter snat to $HOST_LINK_GUEST_IPV4
-        iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\" ip daddr $HOST_LINK_HOST_IPV4 udp dport @$THRURNDIS_PF_SET_NAME counter snat to $HOST_LINK_GUEST_IPV4"
+    THRURNDIS_PF_PREROUTING_RULES="$NFT_RNDIS_INGRESS tcp dport @$THRURNDIS_PF_SET_NAME counter dnat to $HOST_LINK_HOST_IPV4
+        $NFT_RNDIS_INGRESS udp dport @$THRURNDIS_PF_SET_NAME counter dnat to $HOST_LINK_HOST_IPV4
+        $THRURNDIS_PF_HOST_TO_GATEWAY_MATCH tcp dport @$THRURNDIS_PF_SET_NAME counter dnat to $thrurndis_pf_rndis_gateway
+        $THRURNDIS_PF_HOST_TO_GATEWAY_MATCH udp dport @$THRURNDIS_PF_SET_NAME counter dnat to $thrurndis_pf_rndis_gateway"
+    THRURNDIS_PF_FORWARD_RULES="$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS ip daddr $HOST_LINK_HOST_IPV4 tcp dport @$THRURNDIS_PF_SET_NAME ct state new,established counter accept
+        $NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS ip daddr $HOST_LINK_HOST_IPV4 udp dport @$THRURNDIS_PF_SET_NAME ct state new,established counter accept"
+    THRURNDIS_PF_POSTROUTING_RULES="$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS ip daddr $HOST_LINK_HOST_IPV4 tcp dport @$THRURNDIS_PF_SET_NAME counter snat to $HOST_LINK_GUEST_IPV4
+        $NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS ip daddr $HOST_LINK_HOST_IPV4 udp dport @$THRURNDIS_PF_SET_NAME counter snat to $HOST_LINK_GUEST_IPV4"
 }
 
 thrurndis_pf_announce_pending_state() {
@@ -202,6 +207,7 @@ thrurndis_pf_announce_active_state() {
 }
 
 thrurndis_pf_rules_ready() {
+    thrurndis_pf_rndis_gateway=$1
     thrurndis_pf_failures=0
 
     if ! thrurndis_pf_load_configuration; then
@@ -209,27 +215,39 @@ thrurndis_pf_rules_ready() {
         return 1
     fi
 
+    thrurndis_pf_prerouting=$(
+        nft list chain ip "$NFT_TABLE" prerouting 2>/dev/null |
+            "$BB" sed -e 's/^[[:space:]]*//' \
+                -e 's/ counter packets [0-9][0-9]* bytes [0-9][0-9]* / counter /'
+    )
     if [ "$THRURNDIS_PF_ENABLED" -eq 0 ]; then
         if nft list set ip "$NFT_TABLE" "$THRURNDIS_PF_SET_NAME" \
             >/dev/null 2>&1; then
             echo "unexpected port forwarding set"
             return 1
         fi
-        if nft list chain ip "$NFT_TABLE" prerouting 2>/dev/null |
-            "$BB" grep -F "iifname \"$RNDIS_IFACE\"" |
+        if printf '%s\n' "$thrurndis_pf_prerouting" |
+            "$BB" grep -F "$NFT_RNDIS_INGRESS" |
             "$BB" grep -F -w "dnat to $HOST_LINK_HOST_IPV4" \
                 >/dev/null 2>&1; then
             echo "unexpected port forwarding DNAT rule"
             return 1
         fi
+        if printf '%s\n' "$thrurndis_pf_prerouting" |
+            "$BB" grep -F "$NFT_HOST_LINK_INGRESS ip daddr $HOST_LINK_GUEST_IPV4 " |
+            "$BB" grep -E ' (tcp|udp) dport .*dnat to ' |
+            "$BB" grep -Ev ' (tcp|udp) dport 53 dnat to ' >/dev/null 2>&1; then
+            echo "unexpected host-to-RNDIS port forwarding DNAT rule"
+            return 1
+        fi
         if nft list chain ip "$NFT_TABLE" forward 2>/dev/null |
-            "$BB" grep -F "iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\"" |
+            "$BB" grep -F "$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS" |
             "$BB" grep -E '(tcp|udp) dport' >/dev/null 2>&1; then
             echo "unexpected port forwarding allow rule"
             return 1
         fi
         if nft list chain ip "$NFT_TABLE" postrouting 2>/dev/null |
-            "$BB" grep -F "iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\"" |
+            "$BB" grep -F "$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS" |
             "$BB" grep -F -w "snat to $HOST_LINK_GUEST_IPV4" \
                 >/dev/null 2>&1; then
             echo "unexpected port forwarding SNAT rule"
@@ -259,8 +277,8 @@ thrurndis_pf_rules_ready() {
     fi
 
     for thrurndis_pf_protocol in tcp udp; do
-        if ! nft list chain ip "$NFT_TABLE" prerouting 2>/dev/null |
-            "$BB" grep -F "iifname \"$RNDIS_IFACE\"" |
+        if ! printf '%s\n' "$thrurndis_pf_prerouting" |
+            "$BB" grep -F "$NFT_RNDIS_INGRESS" |
             "$BB" grep -F "$thrurndis_pf_protocol dport @$THRURNDIS_PF_SET_NAME" |
             "$BB" grep -F -w "dnat to $HOST_LINK_HOST_IPV4" |
             "$BB" grep -v -F "dnat to $HOST_LINK_HOST_IPV4:" \
@@ -268,8 +286,14 @@ thrurndis_pf_rules_ready() {
             echo "missing $thrurndis_pf_protocol DNAT to $HOST_LINK_HOST_IPV4 without port translation"
             thrurndis_pf_failures=1
         fi
+        if ! printf '%s\n' "$thrurndis_pf_prerouting" |
+            "$BB" grep -Fx "$THRURNDIS_PF_HOST_TO_GATEWAY_MATCH $thrurndis_pf_protocol dport @$THRURNDIS_PF_SET_NAME counter dnat to $thrurndis_pf_rndis_gateway" \
+                >/dev/null 2>&1; then
+            echo "missing $thrurndis_pf_protocol DNAT to RNDIS gateway $thrurndis_pf_rndis_gateway without port translation"
+            thrurndis_pf_failures=1
+        fi
         if ! nft list chain ip "$NFT_TABLE" forward 2>/dev/null |
-            "$BB" grep -F "iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\"" |
+            "$BB" grep -F "$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS" |
             "$BB" grep -F -w "ip daddr $HOST_LINK_HOST_IPV4" |
             "$BB" grep -F "$thrurndis_pf_protocol dport @$THRURNDIS_PF_SET_NAME" |
             "$BB" grep -E 'ct state (new,established|established,new)([[:space:]]|$)' |
@@ -278,7 +302,7 @@ thrurndis_pf_rules_ready() {
             thrurndis_pf_failures=1
         fi
         if ! nft list chain ip "$NFT_TABLE" postrouting 2>/dev/null |
-            "$BB" grep -F "iifname \"$RNDIS_IFACE\" oifname \"$INGRESS_IFACE\"" |
+            "$BB" grep -F "$NFT_RNDIS_INGRESS $NFT_HOST_LINK_EGRESS" |
             "$BB" grep -F -w "ip daddr $HOST_LINK_HOST_IPV4" |
             "$BB" grep -F "$thrurndis_pf_protocol dport @$THRURNDIS_PF_SET_NAME" |
             "$BB" grep -F -w "snat to $HOST_LINK_GUEST_IPV4" |

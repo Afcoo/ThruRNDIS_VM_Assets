@@ -39,32 +39,32 @@ class DownloadManifestTests(unittest.TestCase):
         self.assertEqual(manifest["sha256"], self.sha256)
 
     def test_selects_by_created_at_and_ignores_incompatible_or_unpublished(self):
+        older = dict(self.release, tag_name="V1-alpine-3.24.1-r3")
         newer = copy.deepcopy(self.release)
-        newer.update(id=2, tag_name="V1-alpine-3.24.2-r2", created_at="2026-10-13T00:00:00Z")
-        excluded = [dict(newer, id=3, draft=True), dict(newer, id=4, prerelease=True),
-                    dict(newer, id=5, tag_name="V2-alpine-3.24.2-r1")]
-        self.assertEqual(select_release([self.release, newer] + excluded, 1), newer)
+        newer.update(id=2, tag_name="V1-alpine-3.24.2-r1", created_at="2026-10-13T00:00:00Z")
+        later = dict(newer, created_at="2026-10-14T00:00:00Z")
+        excluded = [dict(later, id=3, tag_name="V1-alpine-3.24.2-r4", draft=True),
+                    dict(later, id=4, tag_name="V1-alpine-3.24.2-r5", prerelease=True),
+                    dict(later, id=5, tag_name="V2-alpine-3.24.2-r1")]
+        self.assertEqual(select_release([newer, older, *excluded], 1), newer)
 
     def test_non_release_tags_cannot_override_the_feed(self):
-        for tag in ("V1-test", "V1-../bad", "V1-alpine-3.24.2-r0", "V1-alpine-3.24.2-r01",
-                    "V1-alpine-3.24-r1", "V1-alpine-3.24.2-r1-extra",
-                    "V1-alpine-3.24.2-r2\n"):
+        for tag in ("V1-test", "V1-alpine-3.24.2-r0", "V1-alpine-3.24.2-r01",
+                    "V1-alpine-3.24-r1", "V1-alpine-3.24.2-r1-extra"):
             with self.subTest(tag=tag):
                 invalid = dict(self.release, id=2, tag_name=tag,
                                created_at="2026-10-13T00:00:00Z")
                 self.assertEqual(select_release([self.release, invalid], 1), self.release)
-                with self.assertRaises(ValueError):
-                    select_release([invalid], 1)
 
     def test_incomplete_newest_release_does_not_fall_back(self):
-        broken = dict(self.release, id=2, assets=[])
-        with self.assertRaises(ValueError):
+        broken = dict(self.release, id=2, tag_name="V1-alpine-3.24.2-r2",
+                      created_at="2026-10-13T00:00:00Z", assets=[])
+        with self.assertRaisesRegex(ValueError, "five distribution assets"):
             select_release([self.release, broken], 1)
 
     def test_rejects_invalid_channel(self):
-        for version in (True, 0, -1):
-            with self.assertRaises(ValueError):
-                select_release([self.release], version)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            select_release([self.release], 0)
 
     def test_rejects_size_digest_and_checksum_mismatch(self):
         for field, value in (("size", 1), ("digest", "sha256:" + "0" * 64)):

@@ -312,6 +312,22 @@ alter the guest's main routing table.
   workflow, PR, tag, and Release state before deciding. Never infer success
   from a partially completed run and never dispatch duplicate runs blindly.
 
+## Review and Test Scope
+
+- For each review finding, identify the supported ThruRNDIS configuration,
+  the current execution path to the failure, and the evidence that the change
+  can cause it. State any prerequisites, including custom setups or manual
+  changes to guest state, and account for them when assigning priority. A
+  mocked state supports a finding when the current code can reach that state
+  through a supported path.
+- When reporting a repeat review, carry forward prior decisions on findings
+  when available. Reopen an item only when a relevant code change or new
+  reproduction evidence affects the earlier decision.
+- Choose test cases from inputs and failure states that can occur in
+  supported ThruRNDIS usage or in this repository's required build,
+  verification, and release workflows. Tie mocks and fixtures to those paths.
+  Add tests only for meaningful regressions that existing checks would miss.
+
 ## Minimum Verification
 
 - Run shell syntax checks, ShellCheck, and `reuse lint`.

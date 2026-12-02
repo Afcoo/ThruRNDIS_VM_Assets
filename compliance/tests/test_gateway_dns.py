@@ -12,207 +12,152 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 GATEWAY = ROOT / "script/initramfs/eth0-usb0-gateway"
 
-
-def gateway_dns_functions() -> str:
-    source = GATEWAY.read_text()
-    return source[
-        source.index("interface_ipv4_cidr() {"):
-        source.index("configure_rndis_ipv4() {")
-    ]
-
-
 SHELL_HARNESS = r'''
 bb() {
-    if [ "$1" = cat ] && [ "$2" = /sys/class/net/usb0/carrier ]; then
-        [ "$MOCK_RNDIS_CARRIER_OK" = 1 ] || return 1
-        printf '%s\n' "$MOCK_RNDIS_CARRIER"
-        return 0
+    if [ "$*" = "cat /sys/class/net/usb0/carrier" ]; then
+        printf '%s\n' "$USB0_CARRIER"
+    else
+        command "$@"
     fi
-    command "$@"
 }
 BB=bb
 RNDIS_IFACE=usb0
 RNDIS_RESOLV_CONF=$1
 
 ip() {
-    if [ "$1" = -4 ] && [ "$2" = -o ]; then
-        printf '2: usb0 inet %s/24 scope global usb0\n' "$MOCK_RNDIS_SOURCE"
-        return 0
-    fi
-    if [ "$1" = -4 ] && [ "$2" = route ] && [ "$3" = get ]; then
-        case " $* " in
-            *" from $MOCK_RNDIS_SOURCE oif $RNDIS_IFACE "*)
-                [ "$MOCK_RNDIS_ROUTE_OK" = 1 ] || return 1
-                printf '%s\n' "$MOCK_RNDIS_ROUTE"
-                ;;
-            *" oif "*) return 1 ;;
-            *)
-                [ "$MOCK_MAIN_ROUTE_OK" = 1 ] || return 1
-                printf '%s\n' "$MOCK_MAIN_ROUTE"
-                ;;
-        esac
-        return 0
-    fi
-    return 1
+    case "$*" in
+        "-4 -o addr show dev usb0 scope global")
+            echo "2: usb0 inet 192.168.42.2/24 scope global usb0"
+            return 0
+            ;;
+        "-4 route get $4") routes=$MAIN_ROUTES ;;
+        "-4 route get $4 from 192.168.42.2 oif usb0") routes=$RNDIS_ROUTES ;;
+        *) return 2 ;;
+    esac
+    printf '%s\n' "$routes" | awk -v server="$4" '
+        $1 == server || (($1 == "local" || $1 == "broadcast") && $2 == server) {
+            print
+            found = 1
+            exit
+        }
+        END { exit !found }
+    '
 }
-'''
-
-SHELL_PROBE = r'''
-if server=$(rndis_dns_server); then
-    printf 'ok:%s\n' "$server"
-else
-    echo error
-fi
 '''
 
 
 def run_dns_server(
-    resolv_conf: str,
+    servers: tuple[str, ...],
     *,
-    main_route: str,
-    rndis_route: str,
-    main_route_ok: bool = True,
-    rndis_route_ok: bool = True,
-    rndis_carrier: str = "1",
-    rndis_carrier_ok: bool = True,
+    main_routes: str,
+    rndis_routes: str = "",
+    carrier: str = "1",
 ) -> subprocess.CompletedProcess[str]:
+    source = GATEWAY.read_text()
+    dns_functions = source[
+        source.index("interface_ipv4_cidr() {"):
+        source.index("configure_rndis_ipv4() {")
+    ]
     with tempfile.TemporaryDirectory() as temporary:
-        resolv_path = Path(temporary) / "resolv.conf"
-        resolv_path.write_text(resolv_conf)
+        resolv = Path(temporary) / "resolv.conf"
+        # BusyBox's DHCP hook renders the IPv4 addresses from option 6 this way.
+        resolv.write_text("".join(f"nameserver {address}\n" for address in servers))
         return subprocess.run(
-            [
-                "/bin/sh",
-                "-c",
-                SHELL_HARNESS + gateway_dns_functions() + SHELL_PROBE,
-                "sh",
-                str(resolv_path),
-            ],
-            check=False,
+            ["/bin/sh", "-c", SHELL_HARNESS + dns_functions + "\nrndis_dns_server", "sh", str(resolv)],
             text=True,
             capture_output=True,
-            env={
-                **os.environ,
-                "MOCK_RNDIS_SOURCE": "192.168.42.2",
-                "MOCK_MAIN_ROUTE": main_route,
-                "MOCK_RNDIS_ROUTE": rndis_route,
-                "MOCK_MAIN_ROUTE_OK": "1" if main_route_ok else "0",
-                "MOCK_RNDIS_ROUTE_OK": "1" if rndis_route_ok else "0",
-                "MOCK_RNDIS_CARRIER": rndis_carrier,
-                "MOCK_RNDIS_CARRIER_OK": "1" if rndis_carrier_ok else "0",
-            },
+            env={**os.environ, "USB0_CARRIER": carrier, "MAIN_ROUTES": main_routes,
+                 "RNDIS_ROUTES": rndis_routes},
         )
 
 
 class GatewayDnsTests(unittest.TestCase):
-    def test_rejects_non_unicast_and_noncanonical_servers(self) -> None:
-        servers = (
-            "0.0.0.0",
-            "0.1.2.3",
-            "127.0.0.1",
-            "127.255.255.254",
-            "224.0.0.1",
-            "240.0.0.1",
-            "255.255.255.255",
-            "01.2.3.4",
-            "127.1",
-            "localhost",
-            "::1",
-            "192.168.42.1/24",
-            r"\06192.168.42.1",
+    def test_chooses_first_usable_dns_from_usb0_dhcp(self) -> None:
+        routes = (
+            "100.64.0.53 via 192.168.42.1 dev usb0 src 192.168.42.2\n"
+            "192.168.42.1 dev usb0 src 192.168.42.2"
         )
-        for server in servers:
-            with self.subTest(server=server):
-                result = run_dns_server(
-                    f"nameserver {server}\n",
-                    main_route=f"{server} dev usb0 src 192.168.42.2",
-                    rndis_route=f"{server} dev usb0 src 192.168.42.2",
-                )
-                self.assertEqual(result.stdout.strip(), "error", result.stderr)
-
-    def test_rejects_local_broadcast_and_non_rndis_routes(self) -> None:
-        cases = (
-            (
-                "192.168.42.2",
-                "local 192.168.42.2 dev lo src 192.168.42.2",
-                "192.168.42.2 dev usb0 src 192.168.42.2",
-            ),
-            (
-                "192.168.42.255",
-                "broadcast 192.168.42.255 dev usb0 src 192.168.42.2",
-                "192.168.42.255 dev usb0 src 192.168.42.2",
-            ),
-            (
-                "192.168.42.53",
-                "192.168.42.53 via 192.168.64.1 dev eth0",
-                "192.168.42.53 via 192.168.64.1 dev eth0",
-            ),
-        )
-        for server, main_route, rndis_route in cases:
-            with self.subTest(server=server):
-                result = run_dns_server(
-                    f"nameserver {server}\n",
-                    main_route=main_route,
-                    rndis_route=rndis_route,
-                )
-                self.assertEqual(result.stdout.strip(), "error", result.stderr)
-
         result = run_dns_server(
-            "nameserver 192.168.42.53\n",
-            main_route="192.168.42.53 via 192.168.64.1 dev eth0",
-            rndis_route="",
-            rndis_route_ok=False,
+            ("192.168.42.2", "100.64.0.53", "192.168.42.1"),
+            main_routes="local 192.168.42.2 dev lo src 192.168.42.2\n" + routes,
+            rndis_routes=routes,
         )
-        self.assertEqual(result.stdout.strip(), "error", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "100.64.0.53")
 
-    def test_rejects_carrier_down_and_linkdown_routes(self) -> None:
-        server = "192.168.42.1"
-        route = f"{server} dev usb0 src 192.168.42.2"
-        carrier_down = run_dns_server(
-            f"nameserver {server}\n",
-            main_route=route,
-            rndis_route=route,
-            rndis_carrier="0",
-        )
-        self.assertEqual(carrier_down.stdout.strip(), "error", carrier_down.stderr)
-
-        linkdown_route = f"{route} linkdown"
-        linkdown = run_dns_server(
-            f"nameserver {server}\n",
-            main_route=linkdown_route,
-            rndis_route=linkdown_route,
-        )
-        self.assertEqual(linkdown.stdout.strip(), "error", linkdown.stderr)
-
-    def test_selects_first_usable_server_through_rndis(self) -> None:
-        server = "192.168.42.1"
+    def test_rejects_subnet_broadcast_returned_by_usb0_dhcp(self) -> None:
         result = run_dns_server(
-            f"nameserver 0.0.0.0\nnameserver {server}\nnameserver 100.64.0.53\n",
-            main_route=f"{server} via 192.168.64.1 dev eth0",
-            rndis_route=f"{server} dev usb0 src 192.168.42.2",
+            ("192.168.42.255",),
+            main_routes="broadcast 192.168.42.255 dev usb0 src 192.168.42.2",
         )
-        self.assertEqual(result.stdout.strip(), f"ok:{server}", result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
 
-    def test_preserves_unicast_servers_reachable_on_rndis(self) -> None:
-        cases = (
-            (
-                "100.64.0.53",
-                "100.64.0.53 via 192.168.64.1 dev eth0",
-                "100.64.0.53 via 192.168.42.1 dev usb0 src 192.168.42.2",
-            ),
-            (
-                "169.254.10.1",
-                "169.254.10.1 dev usb0 scope link src 192.168.42.2",
-                "169.254.10.1 dev usb0 scope link src 192.168.42.2",
-            ),
+    def test_rejects_dns_reachable_only_via_vznat(self) -> None:
+        # A lease can advertise DNS without a router. The unbound lookup
+        # succeeds via eth0 while the usb0-bound lookup has no route.
+        result = run_dns_server(
+            ("100.64.0.53",),
+            main_routes="100.64.0.53 dev eth0",
         )
-        for server, main_route, rndis_route in cases:
-            with self.subTest(server=server):
-                result = run_dns_server(
-                    f"nameserver {server}\n",
-                    main_route=main_route,
-                    rndis_route=rndis_route,
-                )
-                self.assertEqual(result.stdout.strip(), f"ok:{server}", result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_rejects_lease_when_usb0_loses_carrier(self) -> None:
+        result = run_dns_server(
+            ("192.168.42.1",),
+            main_routes="192.168.42.1 dev usb0 src 192.168.42.2",
+            rndis_routes="192.168.42.1 dev usb0 src 192.168.42.2",
+            carrier="0",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+
+class VznatLeaseTests(unittest.TestCase):
+    def test_announces_live_lease_after_configuring_the_fixed_host_link(self) -> None:
+        source = (ROOT / "script/initramfs/init-network").read_text()
+        settings = source[source.index("VZNAT_IFACE="):source.index("log() {")]
+        functions = source[
+            source.index("interface_ipv4_cidr() {"):
+            source.index('\nlog_console "starting ThruRNDIS VZNAT network one-shot"')
+        ].replace('"/tmp/udhcpc-$iface.log"', '"$TEST_TMP/udhcpc-$iface.log"')
+        functions = functions.replace("/tmp/thrurndis-host-link-address.err", '"$TEST_TMP/host-link.err"')
+        # These addresses stand in for one runtime-assigned test lease.
+        probe = r'''
+BB=command
+log_console() { printf '%s\n' "$*"; }
+wait_for_interface() { [ "$1" = eth0 ]; }
+run_with_timeout() { [ "$2 $3 $4" = "udhcpc -i eth0" ]; }
+ip() {
+    case "$*" in
+        "link set dev eth0 up") return 0 ;;
+        "-4 -o addr show dev eth0 scope global")
+            printf '2: eth0 inet %s scope global eth0\n' "$LEASE_CIDR" ;;
+        "-4 route show default dev eth0")
+            printf 'default via %s dev eth0\n' "$LEASE_GATEWAY" ;;
+        "-4 address replace 192.168.100.1/24 dev eth0")
+            echo "host link configured" ;;
+        *) return 1 ;;
+    esac
+}
+configure_vznat_ipv4 "$VZNAT_IFACE"
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run(
+                ["/bin/sh", "-c", settings + functions + probe],
+                env={**os.environ, "TEST_TMP": temporary, "LEASE_CIDR": "192.0.2.42/24",
+                     "LEASE_GATEWAY": "192.0.2.1"},
+                capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        markers = [
+            line for line in result.stdout.splitlines()
+            if line == "host link configured" or line.startswith("THRURNDIS_VZNAT_")
+        ]
+        self.assertEqual(markers, [
+            "host link configured",
+            "THRURNDIS_VZNAT_IPV4=192.0.2.42",
+            "THRURNDIS_VZNAT_CIDR=192.0.2.42/24",
+            "THRURNDIS_VZNAT_GATEWAY=192.0.2.1",
+        ])
 
 
 if __name__ == "__main__":

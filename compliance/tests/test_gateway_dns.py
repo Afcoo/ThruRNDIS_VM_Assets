@@ -73,22 +73,25 @@ def run_dns_server(
 
 class GatewayDnsTests(unittest.TestCase):
     def test_chooses_first_usable_dns_from_usb0_dhcp(self) -> None:
-        routes = (
-            "100.64.0.53 via 192.168.42.1 dev usb0 src 192.168.42.2\n"
-            "192.168.42.1 dev usb0 src 192.168.42.2"
-        )
+        fallback_route = "192.168.42.1 dev usb0 src 192.168.42.2"
         result = run_dns_server(
             ("192.168.42.2", "100.64.0.53", "192.168.42.1"),
-            main_routes="local 192.168.42.2 dev lo src 192.168.42.2\n" + routes,
-            rndis_routes=routes,
+            main_routes=(
+                "local 192.168.42.2 dev lo src 192.168.42.2\n"
+                "100.64.0.53 dev eth0\n"
+                + fallback_route
+            ),
+            rndis_routes="100.64.0.53 via 192.168.42.1 dev usb0 src 192.168.42.2\n" + fallback_route,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "100.64.0.53")
 
     def test_rejects_subnet_broadcast_returned_by_usb0_dhcp(self) -> None:
+        route = "broadcast 192.168.42.255 dev usb0 src 192.168.42.2"
         result = run_dns_server(
             ("192.168.42.255",),
-            main_routes="broadcast 192.168.42.255 dev usb0 src 192.168.42.2",
+            main_routes=route,
+            rndis_routes=route,
         )
         self.assertEqual(result.returncode, 1, result.stderr)
 

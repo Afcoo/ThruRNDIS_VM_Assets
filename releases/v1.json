@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "assetVersion": 1,
-  "tagName": "V1-alpine-3.24.3-r2",
-  "size": 20416520,
-  "sha256": "8b30321fd8802ec7a465f5b83d706d1e275b8ad8bb74cbd5caee4c1cc6b11da2"
+  "tagName": "V1-alpine-3.24.4-r1",
+  "size": 20404792,
+  "sha256": "6991a158cbf2c9db49ac1d414bebd843059afe62717f2da683c1fd0cebe151d9"
 }
